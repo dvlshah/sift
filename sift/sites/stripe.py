@@ -82,6 +82,10 @@ DEFAULT_EXCLUDES: tuple[str, ...] = (
     r"^/atlas/guides(/|$)",   # marketing-heavy, not API docs
     r"^/sitemap(\.xml)?(/|$)",
     r"^/search(/|$)",
+    # Per-day changelog stubs: thousands of one-line entries whose bodies sit
+    # under the publish gate's thin-page floor and add no reference value —
+    # the versioned upgrade guide (/upgrades) stays in scope.
+    r"^/changelog(/|$)",
 )
 
 
