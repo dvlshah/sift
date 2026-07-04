@@ -731,8 +731,11 @@ def flip_current_symlink(root: Path, run_id: str) -> None:
     tmp = link.with_name(link.name + ".new")
     if tmp.exists() or tmp.is_symlink():
         tmp.unlink()
-    # Use relative target so the index is movable on disk.
-    rel = os.path.relpath(target, link.parent)
+    # Use relative target so the index is movable on disk. Resolve the base
+    # too: relpath() is lexical, so mixing a resolved target with an
+    # unresolved base miscounts `..` hops when an ancestor is itself a
+    # symlink (macOS /tmp → /private/tmp) and produces a dangling link.
+    rel = os.path.relpath(target, link.parent.resolve())
     tmp.symlink_to(rel, target_is_directory=True)
     os.replace(tmp, link)
 
