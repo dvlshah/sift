@@ -562,6 +562,178 @@ def seed(
     )
 
 
+@main.command()
+@_config_opt
+@click.option(
+    "--from-json",
+    "json_path",
+    type=click.Path(exists=True, path_type=Path),
+    help="Preview from a {links:[{url,...}, ...]} discovery dump",
+)
+@click.option(
+    "--from-sitemap",
+    "sitemap_url",
+    type=str,
+    help="Preview by fetching one sitemap.xml URL (recursive on sitemap-index)",
+)
+@click.option(
+    "--from-domain",
+    "domain_url",
+    type=str,
+    default=None,
+    help="Preview by auto-discovering every sitemap for a domain "
+    "(robots.txt Sitemap: directives + well-known paths).",
+)
+@click.option(
+    "--host-allow",
+    multiple=True,
+    default=(),
+    help="Only list URLs on these hosts (default: config seed.host_allow)",
+)
+@click.option(
+    "--exclude",
+    "extra_excludes",
+    multiple=True,
+    default=(),
+    help="Additional regex patterns; URLs matching any are skipped.",
+)
+@click.option(
+    "--no-default-excludes",
+    is_flag=True,
+    help="Disable built-in excludes (/sitemap*, /api/*, /print/*, etc.).",
+)
+@click.option(
+    "--limit",
+    type=int,
+    default=0,
+    help="Cap the number of URLs in the output (0 = all). The total count "
+    "stays accurate; the list is truncated.",
+)
+def discover(
+    config_path: Optional[Path],
+    json_path: Optional[Path],
+    sitemap_url: Optional[str],
+    domain_url: Optional[str],
+    host_allow: tuple[str, ...],
+    extra_excludes: tuple[str, ...],
+    no_default_excludes: bool,
+    limit: int,
+):
+    """Preview exactly which URLs a seed would admit — read-only.
+
+    Runs the same discovery + filter pipeline as `sift seed` (canonicalize,
+    dedupe, host allow-list, exclude patterns, robots.txt) but writes
+    NOTHING — no manifest, no state on disk. Emits a single JSON document on
+    stdout: {"type":"discovery","total",...,"urls":[{url,tier,lastmod},...]}.
+    Built for pre-crawl review/approval surfaces (a hosted platform showing
+    the operator what a crawl would touch and cost before it starts) and for
+    scoping a config's host_allow/excludes without dirtying an index root.
+    """
+    from .sources import JsonFileSource, SeedSource
+    from .sources.sitemap import AutoSitemapSource, SitemapSource
+
+    cfg = _load_cli_config(config_path)
+    sources: list[SeedSource] = []
+    if json_path:
+        sources.append(JsonFileSource(json_path))
+    if sitemap_url:
+        sources.append(SitemapSource(sitemap_url, user_agent=cfg.crawl.user_agent))
+    if domain_url:
+        sources.append(AutoSitemapSource(domain_url, user_agent=cfg.crawl.user_agent))
+    if not sources:
+        raise click.UsageError(
+            "provide --from-json, --from-sitemap, or --from-domain"
+        )
+
+    allowed_hosts = host_allow or cfg.seed.host_allow
+    allowed = {h.lower() for h in allowed_hosts}
+
+    # Same exclude assembly as seed.
+    use_defaults = not no_default_excludes and cfg.seed.use_default_excludes
+    patterns = list(cfg.seed.extra_exclude_patterns) + list(extra_excludes)
+    if use_defaults:
+        patterns = list(DEFAULT_EXCLUDE_PATTERNS) + patterns
+    excludes = compile_excludes(tuple(patterns))
+
+    robots_gate = None
+    if cfg.crawl.respect_robots:
+        from .robots import RobotsGate
+
+        robots_gate = RobotsGate(cfg.crawl.user_agent)
+
+    raw: list[tuple[str, Optional[str]]] = []
+    for src in sources:
+        for url, lm in src.discover():
+            if url:
+                raw.append((url, lm))
+
+    profile = sites_mod.current_profile()
+    if robots_gate is not None:
+        prewarm_urls: list[str] = []
+        for u, _ in raw:
+            cu = canonicalize_url(u)
+            prewarm_urls.append(cu)
+            api = profile.api_url(cu)
+            if api:
+                prewarm_urls.append(api)
+        robots_gate.prewarm(prewarm_urls)
+
+    # Mirror seed's admission filter (see the loop in `seed`), collecting
+    # instead of upserting. Dedupe on the canonical URL — seed gets that for
+    # free from the manifest primary key.
+    seen: set[str] = set()
+    urls: list[dict] = []
+    total = 0
+    truncated = False
+    skipped_host = skipped_excluded = skipped_robots = skipped_malformed = 0
+    for raw_url, lm in raw:
+        url = canonicalize_url(raw_url)
+        if url in seen:
+            continue
+        seen.add(url)
+        if is_malformed_url(url):
+            skipped_malformed += 1
+            continue
+        host = url.split("//", 1)[-1].split("/", 1)[0].lower()
+        if host not in allowed:
+            skipped_host += 1
+            continue
+        if is_excluded(url, excludes):
+            skipped_excluded += 1
+            continue
+        if robots_gate is not None:
+            if not robots_gate.allowed(url):
+                skipped_robots += 1
+                continue
+            api = profile.api_url(url)
+            if api is not None and not robots_gate.allowed(api):
+                skipped_robots += 1
+                continue
+        total += 1
+        if limit and len(urls) >= limit:
+            truncated = True
+            continue
+        urls.append({"url": url, "tier": classify_tier(url).value, "lastmod": lm})
+
+    click.echo(
+        json.dumps(
+            {
+                "type": "discovery",
+                "total": total,
+                "truncated": truncated,
+                "skipped": {
+                    "host": skipped_host,
+                    "excluded": skipped_excluded,
+                    "robots": skipped_robots,
+                    "malformed": skipped_malformed,
+                },
+                "urls": urls,
+            },
+            separators=(",", ":"),
+        )
+    )
+
+
 def _total_rows(conn) -> int:
     return conn.execute("SELECT COUNT(*) FROM manifest").fetchone()[0]
 
