@@ -1471,6 +1471,28 @@ def run(
                 "native_skipped": memo.skipped,
             }
         click.echo(json.dumps(run_summary, indent=2))
+        # Machine-readable NDJSON summary line for supervisors (the hosted
+        # platform's worker tier parses stdout line-wise for a single
+        # `{"type":"summary",...}` line to write page_count/content_hash back
+        # to its run bookkeeping). The pretty block above stays for humans;
+        # this one must remain a single compact line.
+        merkle_root = None
+        try:
+            with open(snap, encoding="utf-8") as f:
+                merkle_root = (json.load(f).get("integrity") or {}).get("merkle_root")
+        except (OSError, json.JSONDecodeError):
+            pass
+        machine_summary = {
+            "type": "summary",
+            "run_id": run_id,
+            "published": ok,
+            "page_count": int(state_counts.get("FRESH", 0))
+            + int(state_counts.get("FROZEN", 0)),
+            "content_hash": merkle_root,
+            "failed_gates": failed_gates,
+            "total_sec": total,
+        }
+        click.echo(json.dumps(machine_summary, separators=(",", ":")))
         # Exit codes (see docstring): 0 fully published, 1 pipeline error (Click
         # bubbles unhandled exceptions automatically), 2 degraded (gates failed).
         if not ok:
