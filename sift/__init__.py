@@ -16,7 +16,7 @@ bumping a version triggers re-derivation from cached raw, not refetch.
 See README.md for the full design.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 # Provenance stamp on manifest rows — a *behavioral* version (like
 # EXTRACTOR_VERSION), bumped only when crawl/fetch behavior changes, not on
 # every package release. this is the initial public release; crawl behavior is unchanged, so this stays.

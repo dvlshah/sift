@@ -6,7 +6,23 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] — Proof-carrying answers + time-travel reads
+
 ### Added
+- **`sift discover` — read-only pre-crawl preview.** Runs the same admission
+  pipeline as `seed` (canonicalize → dedupe → host allow-list → excludes →
+  robots.txt) but writes **nothing** — no manifest, no state on disk — and emits
+  a single JSON document on stdout:
+  `{type:"discovery", total, truncated, skipped:{host,excluded,robots,malformed},
+  urls:[{url,tier,lastmod}]}`. Built for pre-crawl review/approval surfaces (show
+  an operator exactly which URLs a crawl would touch, and what it would cost,
+  before fetching a byte) and for scoping a config's `host_allow`/excludes without
+  dirtying an index root. Takes `--from-json` / `--from-sitemap` / `--from-domain`,
+  plus `--host-allow`, `--exclude`, `--no-default-excludes`, and `--limit`.
+- **Machine-readable `run` summary.** `sift run` now emits a final NDJSON line —
+  `{type:"summary", page_count, content_hash, run_id, ...}` — so a supervising
+  process can parse the outcome (published run id, content/Merkle hash, page
+  count) without scraping human-readable log output.
 - **API-as-source acquisition transport (`SiteProfile.api_url`)** — index sites
   that render content client-side (a JS shell over an XHR call) by fetching the
   official API the page itself calls. A profile maps a canonical URL to its API
@@ -128,6 +144,15 @@ All notable changes are documented here. The format follows
   (`v2` → `v2+<hash>`), so editing a profile's noise-stripping correctly
   invalidates stored `content_hash`es instead of silently reusing stale ones.
   Zero-pattern profiles keep the bare `v2` (no re-extraction churn on upgrade).
+
+### Fixed
+- **`publish` resolves the symlink base when flipping `current/`.** The atomic
+  swap now resolves both the target and the link's parent before computing the
+  relative path, so `current/` no longer dangles on filesystems where the run
+  directory is itself under a symlink (observed on macOS `/tmp`).
+- **Stripe profile excludes `/changelog` per-day stubs.** The tiny per-day
+  changelog pages (≈16-byte bodies) were tripping the `schema_sanity` thin-page
+  gate on capped crawls; `StripeDocsProfile` now excludes them at seed.
 
 ### Security
 - **SSRF allow-list enforced on the browser fetch path** — a redirect that lands
