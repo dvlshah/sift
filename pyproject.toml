@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sift-engine"
-version = "0.2.0"
+version = "0.3.0"
 description = "Sift — deterministic website indexing for grep-first LLM agents"
 readme = "README.md"
 license = "Apache-2.0"

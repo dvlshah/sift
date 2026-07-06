@@ -71,7 +71,7 @@ sift --version && which sift-mcp  # confirm it's on PATH
 Download the skill so you (the agent) know how to build, operate, and query an index.
 Read .claude/skills/sift/SKILL.md after downloading — it is the source of truth for the rest.
 ```bash
-SKILL=https://raw.githubusercontent.com/dvlshah/sift/v0.2.0/.claude/skills/sift
+SKILL=https://raw.githubusercontent.com/dvlshah/sift/v0.3.0/.claude/skills/sift
 mkdir -p .claude/skills/sift/reference
 curl -fsSL $SKILL/SKILL.md -o .claude/skills/sift/SKILL.md
 for f in cli config mcp-tools; do curl -fsSL $SKILL/reference/$f.md -o .claude/skills/sift/reference/$f.md; done
@@ -93,6 +93,8 @@ sift run    --root ./sift-index --config sift.toml --limit 25 --coverage-base pl
 sift verify --root ./sift-index --skip-signature
 ```
 Drop `--limit 25 --coverage-base planned` for a full crawl once extraction looks good.
+Preview exactly which URLs a crawl would touch — and how many — *without fetching a
+byte*: `sift discover --from-domain TARGET_SITE` (writes nothing; emits JSON).
 No `sitemap.xml` (or an incomplete one)? After a run, `sift seed --from-frontier`
 extracts in-scope links from the fetched pages and crawls one hop deeper each pass.
 Hardened / bot-blocked host (Cloudflare/Akamai/Imperva) → add `--impersonate-fallback`
@@ -174,7 +176,7 @@ Your agent reads the published snapshot **read-only** over MCP: `snapshot_status
 
 > **Open core, Apache-2.0.** This repo is the full open-source engine (pipeline + MCP server) and runs standalone. A hosted platform built on it is in development.
 
-**Status — v0.2.0**; tests green on Python 3.11–3.13. Adds the tiered fetch transport (native → curl_cffi → browser → Firecrawl) for hardened and JS-rendered sites. Known limits: no run-dir GC yet, stdout-only logging, stdio-only MCP transport. Issues & roadmap → [GitHub Issues](https://github.com/dvlshah/sift/issues).
+**Status — v0.3.0**; tests green on Python 3.11–3.13. Adds proof-carrying answers (`prove` / `verify-proof` + an RFC-3161 timestamp anchor), time-travel reads (`changed_since`, `diff_md`, `as_of` over retained snapshots), API acquisition/content transports (`api_url` source + `json` extract), robots + SSRF + bot-challenge hardening, digital-PDF tables, a recursive link frontier, and `sift discover` (read-only pre-crawl preview). Known limits: no run-dir GC yet, stdout-only logging, stdio-only MCP transport. Issues & roadmap → [GitHub Issues](https://github.com/dvlshah/sift/issues).
 
 ## License
 
