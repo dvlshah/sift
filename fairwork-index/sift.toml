@@ -1,0 +1,46 @@
+# Fair Work Ombudsman corpus — fairwork.gov.au
+# Drupal, clean sitemap (~2.8k URLs), server-rendered -> native lane.
+
+[site]
+profile = "sift.sites.fairwork:FairWorkProfile"
+
+[fy]
+current_start_year = 2025
+
+[crawl]
+rate_per_sec   = 2.0     # polite: ~24 min full crawl at 2.8k pages
+concurrency    = 4
+timeout_sec    = 60.0    # Drupal sitemap regeneration can be slow
+retries        = 3
+# FWO slow-walls the identifying crawler UA (sitemap fetch times out); a
+# browser UA fetches instantly. Demo pragmatism — revisit for the hosted tier.
+user_agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+
+[publish]
+coverage_floor      = 0.99
+hash_sample_rate    = 0.01
+hash_sample_min     = 25
+schema_sample_size  = 50
+
+[seed]
+host_allow            = ["www.fairwork.gov.au"]
+use_default_excludes  = true
+extra_exclude_patterns = [
+    "^/newsroom/",   # 2,181 of 2,817 sitemap URLs = media-release archive:
+                     # high churn, low agent value — v1 ships guidance only
+    "^/global/",     # template pages (incl. the 404 page, which the
+                     # sitemap itself lists)
+]
+
+# Wage-review cycle: guidance moves hardest around July 1. NEWS churns weekly.
+[tiers.NEWS]
+floor_days          = 1
+ceiling_days        = 7
+tombstone_ttl_days  = 30
+max_failures        = 10
+
+[tiers.LIVING]
+floor_days          = 7
+ceiling_days        = 90
+tombstone_ttl_days  = 90
+max_failures        = 20

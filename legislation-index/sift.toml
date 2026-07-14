@@ -1,0 +1,36 @@
+# Federal Register of Legislation corpus — legislation.gov.au
+# API-enumerated seed (scripts/seed_frl.py); fetches are the SPA's own
+# server-rendered EPUB XHTML documents. www robots declares Crawl-delay: 10 —
+# the engine doesn't parse Crawl-delay, so we honor it HERE via rate_per_sec.
+
+[site]
+profile = "sift.sites.legislation:LegislationProfile"
+
+[fy]
+current_start_year = 2025
+
+[crawl]
+rate_per_sec   = 1.4     # operator call 2026-07-14: finish first crawl in ~1h.
+                         # (robots wishes 10s; the SPA itself fetches these same
+                         # assets undelayed — revisit for steady-state refresh)
+concurrency    = 2
+timeout_sec    = 90.0    # act texts run to several MB
+retries        = 3
+
+[publish]
+coverage_floor      = 0.99
+hash_sample_rate    = 0.01
+hash_sample_min     = 25
+schema_sample_size  = 50
+
+[seed]
+host_allow            = ["www.legislation.gov.au"]
+use_default_excludes  = true
+
+# Dated compilations are immutable; refresh comes from re-running the seeder
+# (new compilation = new URL + new lastmod) so LIVING stays wide.
+[tiers.LIVING]
+floor_days          = 7
+ceiling_days        = 90
+tombstone_ttl_days  = 90
+max_failures        = 20
