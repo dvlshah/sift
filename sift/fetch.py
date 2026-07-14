@@ -18,7 +18,7 @@ import gzip
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING, Iterable, Iterator, Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -175,6 +175,20 @@ def load_completed_urls(fetch_log: Path) -> set[str]:
             except (json.JSONDecodeError, KeyError):
                 continue
     return done
+
+
+def iter_fetch_log(fetch_log: Path) -> Iterator["FetchResult"]:
+    """Yield every parseable FetchResult in fetch_log, skipping torn/junk
+    lines (same tolerance every consumer has always had — a line torn by a
+    crash mid-write just means that URL gets refetched next run)."""
+    if not fetch_log.exists():
+        return
+    with fetch_log.open() as f:
+        for line in f:
+            try:
+                yield FetchResult(**json.loads(line))
+            except (json.JSONDecodeError, TypeError):
+                continue
 
 
 def host_of(url: str) -> str:

@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -55,7 +56,12 @@ from .classify import (
 )
 from .commit import commit as commit_phase
 from .config import IndexConfig, load_config
-from .extract import EXTRACTOR_VERSION, extract_all
+from .extract import (
+    EXTRACTOR_VERSION,
+    StreamingExtractor,
+    default_extract_workers,
+    extract_all,
+)
 from .fetch import FetchInput, HostTierMemo, fetch_all
 from .manifest import (
     counts_by_state,
@@ -117,6 +123,12 @@ def _load_cli_config(path: Optional[Path]) -> IndexConfig:
     #    [browser].enabled=true but the optional dep is missing — so a box
     #    that lost Playwright couldn't index its HTTP-only majority at all.
     return cfg
+
+
+def _resolve_extract_workers(cfg: IndexConfig, override: Optional[int]) -> int:
+    """--workers wins over [extract].workers; 0 (either place) = auto-size."""
+    w = override if override is not None else cfg.extract.workers
+    return w if w > 0 else default_extract_workers()
 
 
 def _new_run_id() -> str:
@@ -982,36 +994,45 @@ def fetch(
 @_root_opt
 @_config_opt
 @click.option("--run-id", required=True)
-def extract(root: Path, config_path: Optional[Path], run_id: str):
+@click.option(
+    "--workers",
+    type=int,
+    default=None,
+    help="Extractor processes. Default: [extract].workers from config "
+    "(0 = auto: cpu-2 capped at 8); 1 = serial in-process.",
+)
+def extract(
+    root: Path, config_path: Optional[Path], run_id: str, workers: Optional[int]
+):
     """Phase 3: HTML -> normalized markdown -> content hash."""
-    _load_cli_config(config_path)
+    cfg = _load_cli_config(config_path)
+    eff_workers = _resolve_extract_workers(cfg, workers)
     conn = open_db(paths.manifest_path(root))
     with _fail_run_on_crash(conn, run_id):
         record_run_phase(conn, run_id, "extract")
-        # Stream the fetch.log synchronously (the async iter wrapper is overkill here).
         fl = paths.fetch_log_path(root, run_id)
         el = paths.extract_log_path(root, run_id)
-        fetches = []
-        if fl.exists():
-            from .fetch import FetchResult
+        from .fetch import iter_fetch_log
 
-            with fl.open() as f:
-                for line in f:
-                    try:
-                        fetches.append(FetchResult(**json.loads(line)))
-                    except Exception:
-                        continue
         n = extract_all(
-            fetches,
+            iter_fetch_log(fl),
             root=root,
             run_id=run_id,
             conn=conn,
             crawler_version=CRAWLER_VERSION,
             extract_log=el,
+            workers=eff_workers,
+            worker_config_path=cfg.source_path,
         )
         click.echo(
             json.dumps(
-                {"run_id": run_id, "extracted": n, "extract_log": str(el)}, indent=2
+                {
+                    "run_id": run_id,
+                    "extracted": n,
+                    "workers": eff_workers,
+                    "extract_log": str(el),
+                },
+                indent=2,
             )
         )
 
@@ -1133,6 +1154,13 @@ def purge_cmd(root: Path, config_path: Optional[Path], dry_run: bool):
     default=True,
     help="Run publish (consolidate + gates + symlink swap) after commit. Default true.",
 )
+@click.option(
+    "--workers",
+    type=int,
+    default=None,
+    help="Extractor processes. Default: [extract].workers from config "
+    "(0 = auto: cpu-2 capped at 8); 1 = serial in-process.",
+)
 def re_extract_cmd(
     root: Path,
     config_path: Optional[Path],
@@ -1140,6 +1168,7 @@ def re_extract_cmd(
     tiers: tuple[str, ...],
     include_frozen: bool,
     publish: bool,
+    workers: Optional[int],
 ):
     """Re-extract every eligible row from its cached raw blob (no network).
 
@@ -1155,7 +1184,8 @@ def re_extract_cmd(
     import time as _time
     from .extract import re_extract_corpus
 
-    _load_cli_config(config_path)
+    cfg = _load_cli_config(config_path)
+    eff_workers = _resolve_extract_workers(cfg, workers)
     conn = open_db(paths.manifest_path(root))
     init_schema(conn)
 
@@ -1183,6 +1213,8 @@ def re_extract_cmd(
             crawler_version=CRAWLER_VERSION,
             fresh_only=fresh_only,
             tiers=tier_filter,
+            workers=eff_workers,
+            worker_config_path=cfg.source_path,
         )
         extract_dt = round(_time.perf_counter() - t0, 2)
         click.echo(f"processed {n_processed} rows in {extract_dt}s")
@@ -1494,6 +1526,24 @@ def run(
         # is on the configured allow-list. Empty allow-list → None (no check).
         allowed_hosts = frozenset(h.lower() for h in cfg.seed.host_allow) or None
 
+        # PIPELINED EXTRACT — the consumer starts alongside the fetcher and
+        # eats results as they land (fetch is network-bound, extract is
+        # CPU-bound: near-perfect overlap). on_result fires on the event-loop
+        # thread, which is also the thread that opened `conn`, so submit()'s
+        # manifest read stays single-threaded. Extraction itself happens on
+        # the extractor's dispatcher thread / worker processes.
+        el = paths.extract_log_path(root, run_id)
+        eff_workers = _resolve_extract_workers(cfg, None)
+        extractor = StreamingExtractor(
+            root=root,
+            run_id=run_id,
+            conn=conn,
+            crawler_version=CRAWLER_VERSION,
+            extract_log=el,
+            workers=eff_workers,
+            worker_config_path=cfg.source_path,
+        )
+
         async def _do_fetch() -> int:
             pool = None
             if needs_browser_run:
@@ -1515,6 +1565,7 @@ def run(
                     thin_text_threshold=cfg.crawl.thin_text_threshold,
                     memo=memo,
                     allowed_hosts=allowed_hosts,
+                    on_result=extractor.submit,
                 )
             finally:
                 if pool is not None:
@@ -1524,33 +1575,27 @@ def run(
                 if imp_pool is not None:
                     await imp_pool.aclose()
 
-        n_fetched = asyncio.run(_do_fetch())
+        try:
+            n_fetched = asyncio.run(_do_fetch())
+        except BaseException:
+            # Fetch died: settle the extractor so worker processes can't
+            # outlive the run. Its progress so far is durable (append-only
+            # extract.log), so the resume path picks up where this stopped.
+            with contextlib.suppress(BaseException):
+                extractor.drain()
+            raise
         click.echo(f"fetched: {n_fetched}")
         fetch_dt = _end(ph)
 
-        # EXTRACT
+        # EXTRACT — most docs were already extracted while fetch ran; sweep
+        # fetch.log for what on_result never saw (a resumed fetch skips
+        # already-fetched URLs, so the log is the source of truth), then
+        # drain the tail.
         record_run_phase(conn, run_id, "extract")
-        from .fetch import FetchResult
-
-        fetches = []
-        if fl.exists():
-            with fl.open() as f:
-                for line in f:
-                    try:
-                        fetches.append(FetchResult(**json.loads(line)))
-                    except Exception:
-                        continue
-        el = paths.extract_log_path(root, run_id)
         ph = _phase("extract")
-        n_extr = extract_all(
-            fetches,
-            root=root,
-            run_id=run_id,
-            conn=conn,
-            crawler_version=CRAWLER_VERSION,
-            extract_log=el,
-        )
-        click.echo(f"extracted: {n_extr}")
+        extractor.submit_backlog(fl)
+        n_extr = extractor.drain()
+        click.echo(f"extracted: {n_extr} (workers={eff_workers}, pipelined)")
         _end(ph)
 
         # COMMIT
@@ -1628,6 +1673,10 @@ def run(
             "timings_sec": timings,
             "total_sec": total,
             "fetch_throughput_req_per_sec": throughput,
+            # Extract overlaps fetch: timings_sec.extract is only the tail
+            # drained after fetch finished, not the extract phase's true cost.
+            "extract_workers": eff_workers,
+            "pipelined": True,
             "exit_code": 0 if ok else 2,
         }
         if fc_pool is not None:

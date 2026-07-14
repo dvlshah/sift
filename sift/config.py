@@ -151,6 +151,21 @@ class PublishConfig:
 
 
 @dataclass(frozen=True)
+class ExtractConfig:
+    """Extract-phase execution model.
+
+    workers = 0  -> auto: cpu_count - 2 (headroom for the fetch loop and the
+                   log-writer thread), capped at 8, floor 1.
+    workers = 1  -> in-process serial (the pre-pool behavior; monkeypatchable,
+                   easiest to debug).
+    workers = N  -> N extractor processes. Extraction is pure CPU (lxml /
+                   trafilatura), so this scales near-linearly until disk or
+                   core count binds.
+    """
+    workers: int = 0
+
+
+@dataclass(frozen=True)
 class SeedConfig:
     host_allow: tuple[str, ...] = ("www.ato.gov.au",)
     use_default_excludes: bool = True
@@ -212,6 +227,7 @@ class IndexConfig:
     """The whole config tree, loaded once at CLI startup."""
     current_fy_start_year: int = 2025
     crawl: CrawlConfig = field(default_factory=CrawlConfig)
+    extract: ExtractConfig = field(default_factory=ExtractConfig)
     publish: PublishConfig = field(default_factory=PublishConfig)
     seed: SeedConfig = field(default_factory=SeedConfig)
     site: SiteConfig = field(default_factory=SiteConfig)
@@ -329,6 +345,7 @@ def load_config(path: Optional[Path] = None) -> IndexConfig:
         data = tomllib.load(f)
 
     crawl_raw = data.get("crawl", {})
+    extract_raw = data.get("extract", {})
     publish_raw = data.get("publish", {})
     seed_raw = data.get("seed", {})
     site_raw = data.get("site", {})
@@ -349,6 +366,9 @@ def load_config(path: Optional[Path] = None) -> IndexConfig:
             host_block_floor=int(crawl_raw.get("host_block_floor", 3)),
             firecrawl=_parse_firecrawl_config(crawl_raw.get("firecrawl", {})),
             impersonate=_parse_impersonate_config(crawl_raw.get("impersonate", {})),
+        ),
+        extract=ExtractConfig(
+            workers=int(extract_raw.get("workers", 0)),
         ),
         publish=PublishConfig(
             coverage_floor=float(publish_raw.get("coverage_floor", 0.99)),
