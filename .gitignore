@@ -23,6 +23,10 @@ dist/
 index/
 test-index/
 test-sift/
+# corpus roots (fairwork-index/, legislation-index/, ...): data is operator
+# state — track only the config
+*-index/*
+!*-index/sift.toml
 .crawl-cache/
 *.db-journal
 *.db-wal
