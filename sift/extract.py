@@ -14,12 +14,18 @@ also short-circuit (raw didn't change, so the markdown can't have either).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import multiprocessing
+import os
+import queue
 import re
 import sqlite3
+import threading
 from collections import Counter
 from collections.abc import Iterable
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Optional
@@ -54,8 +60,8 @@ from .classify import (
     parent_guide,
 )
 from ._io import atomic_write_text, sha256_hex
-from .fetch import FetchResult, read_raw_blob
-from .manifest import get_row
+from .fetch import FetchResult, iter_fetch_log, read_raw_blob
+from .manifest import ManifestRow, get_row
 from .normalize import normalize_for_hash, normalizer_version
 from .quality import admit_content
 from .sites import current_profile
@@ -622,6 +628,27 @@ def extract_one(
 ) -> ExtractResult:
     """Process one fetch outcome. Idempotent: same fetch -> same extract result.
 
+    Thin wrapper: the manifest lookup here is the ONLY database touch on the
+    whole extract path. Everything below it is pure CPU + disjoint file
+    writes — which is what lets extract_one_with_prev run in worker
+    processes with no connection at all.
+    """
+    return extract_one_with_prev(
+        fetch, get_row(conn, fetch.url),
+        root=root, run_id=run_id, crawler_version=crawler_version,
+    )
+
+
+def extract_one_with_prev(
+    fetch: FetchResult,
+    prev: Optional[ManifestRow],
+    *,
+    root: Path,
+    run_id: str,
+    crawler_version: str,
+) -> ExtractResult:
+    """extract_one with the prior manifest row already in hand (conn-free).
+
     Containment boundary: any unexpected exception from the blob read,
     parse/hash, or file write in the inner implementation is caught and
     recorded as a single ok=False ("extract-error:<Type>") row. One
@@ -631,7 +658,7 @@ def extract_one(
     """
     try:
         return _extract_one(
-            fetch, root=root, run_id=run_id, conn=conn,
+            fetch, prev, root=root, run_id=run_id,
             crawler_version=crawler_version,
         )
     except Exception as e:
@@ -643,14 +670,13 @@ def extract_one(
 
 def _extract_one(
     fetch: FetchResult,
+    prev: Optional[ManifestRow],
     *,
     root: Path,
     run_id: str,
-    conn: sqlite3.Connection,
     crawler_version: str,
 ) -> ExtractResult:
     url = fetch.url
-    prev = get_row(conn, url)
 
     # 304: nothing to extract, no md file written for this run.
     if fetch.status == 304:
@@ -772,6 +798,8 @@ def re_extract_corpus(
     crawler_version: str,
     fresh_only: bool = True,
     tiers: Optional[tuple[str, ...]] = None,
+    workers: int = 1,
+    worker_config_path: Optional[str] = None,
 ) -> tuple[Path, Path, int]:
     """Re-extract every FRESH/FROZEN row from its cached raw blob, producing
     a new fetch.log + extract.log for `run_id` that the commit phase can apply.
@@ -820,19 +848,226 @@ def re_extract_corpus(
             f.write(fr.to_json_line())
 
     # Run extract — short-circuits when raw_hash + extractor/normalizer versions match
-    fetches = []
-    with fl.open() as f:
-        for line in f:
-            try:
-                fetches.append(FetchResult(**json.loads(line)))
-            except (json.JSONDecodeError, TypeError):
-                continue
-
     n = extract_all(
-        fetches, root=root, run_id=run_id, conn=conn,
+        iter_fetch_log(fl), root=root, run_id=run_id, conn=conn,
         crawler_version=crawler_version, extract_log=el,
+        workers=workers, worker_config_path=worker_config_path,
     )
     return fl, el, n
+
+
+# --- Parallel + pipelined execution ------------------------------------------
+#
+# One mechanism serves three callers: standalone `sift extract` (bulk),
+# `sift run` (streaming behind the fetcher via fetch_all's on_result hook),
+# and `sift re-extract` (bulk over synthesized fetch entries). The caller
+# thread feeds FetchResults in; a dispatcher thread owns the process pool and
+# is the ONLY writer of extract.log, so the append-only resume journal keeps
+# exactly its old semantics. commit joins fetch.log/extract.log by URL, so
+# the pool's completion-order writes are safe.
+
+
+def default_extract_workers() -> int:
+    """Auto worker count: leave two cores of headroom (the async fetch loop +
+    the dispatcher/writer thread), cap at 8 (the win flattens while startup
+    and memory cost keep growing), floor at 1 (tiny boxes stay serial)."""
+    n = os.cpu_count() or 2
+    return max(1, min(n - 2, 8))
+
+
+# Worker processes use a spawn context on every platform: deterministic
+# cross-platform behavior, and no fork-while-threaded hazards (the dispatcher
+# thread exists when the pool comes up). Spawned workers import sift fresh,
+# so per-process state (site profile, FY year) is rebuilt in _pool_init —
+# kept in lockstep with the extraction-relevant subset of
+# cli._load_cli_config.
+
+_POOL_STATE: dict = {}
+
+
+def _pool_init(
+    config_path: Optional[str], root: str, run_id: str, crawler_version: str
+) -> None:
+    from . import sites as sites_mod
+    from .classify import set_current_fy_start_year
+    from .config import load_config
+
+    cfg = load_config(Path(config_path) if config_path else None)
+    sites_mod.set_profile(sites_mod.load_profile(cfg.site.profile))
+    set_current_fy_start_year(cfg.current_fy_start_year)
+    _POOL_STATE.update(root=Path(root), run_id=run_id, crawler_version=crawler_version)
+
+
+def _pool_extract(fetch: FetchResult, prev: Optional[ManifestRow]) -> str:
+    """Runs in a worker process. Returns the extract.log line (the parent
+    writes it — single-writer invariant)."""
+    res = extract_one_with_prev(
+        fetch, prev,
+        root=_POOL_STATE["root"], run_id=_POOL_STATE["run_id"],
+        crawler_version=_POOL_STATE["crawler_version"],
+    )
+    return res.to_json_line()
+
+
+_SENTINEL = object()
+
+
+class StreamingExtractor:
+    """Extract fetch results as they arrive, optionally in worker processes.
+
+    submit() is cheap (a manifest read + queue put) and safe to call from the
+    fetch loop's on_result callback — that is what overlaps extraction with
+    the network phase. The dispatcher thread owns the pool and the extract_log
+    handle; results append in completion order.
+
+    Contract mirrors the old serial extract_all:
+      * resume — URLs already in extract_log are skipped (built once, at
+        construction), and submit() is idempotent per URL within a run;
+      * durability — every completed doc is flushed to the log before it
+        counts, so a crash loses at most in-flight work;
+      * containment — per-doc failures become ok=False rows (see
+        extract_one_with_prev); only infrastructure failures (e.g. a broken
+        pool) surface as exceptions, from drain().
+
+    workers <= 1 runs extraction inline on the dispatcher thread — the exact
+    pre-pool code path (and the one monkeypatch-based tests rely on) — while
+    still overlapping with fetch when used via on_result.
+    """
+
+    def __init__(
+        self,
+        *,
+        root: Path,
+        run_id: str,
+        conn: sqlite3.Connection,
+        crawler_version: str,
+        extract_log: Path,
+        workers: int = 1,
+        worker_config_path: Optional[str] = None,
+    ) -> None:
+        self._root = root
+        self._run_id = run_id
+        self._conn = conn  # caller-thread use only (submit does the get_row)
+        self._crawler_version = crawler_version
+        self._extract_log = extract_log
+        self._workers = max(1, workers)
+        # Workers re-resolve the config; make the path CWD-independent.
+        self._worker_config_path = (
+            str(Path(worker_config_path).resolve()) if worker_config_path else None
+        )
+        self._seen: set[str] = set()
+        if extract_log.exists():
+            with extract_log.open() as f:
+                for line in f:
+                    try:
+                        self._seen.add(json.loads(line)["url"])
+                    except (json.JSONDecodeError, KeyError):
+                        continue
+        self._q: queue.SimpleQueue = queue.SimpleQueue()
+        self._thread = threading.Thread(
+            target=self._dispatch, name="sift-extract-dispatch", daemon=True
+        )
+        self._started = False
+        self._drained = False
+        self._count = 0
+        self._error: Optional[BaseException] = None
+
+    def submit(self, fetch: FetchResult) -> None:
+        """Queue one fetch result for extraction (skips URLs already done or
+        already submitted). Called from the fetch loop or a bulk feeder."""
+        if self._error is not None:
+            raise RuntimeError("extract dispatcher failed") from self._error
+        if self._drained:
+            raise RuntimeError("submit() after drain()")
+        if fetch.url in self._seen:
+            return
+        self._seen.add(fetch.url)
+        prev = get_row(self._conn, fetch.url)
+        if not self._started:
+            self._thread.start()
+            self._started = True
+        self._q.put((fetch, prev))
+
+    def submit_backlog(self, fetch_log: Path) -> None:
+        """Submit everything in a fetch.log not already seen. Run this after
+        the fetch phase: a resumed fetch skips previously-fetched URLs, so
+        on_result never fires for them — the log is the source of truth."""
+        for fr in iter_fetch_log(fetch_log):
+            self.submit(fr)
+
+    def drain(self) -> int:
+        """Block until everything submitted is extracted and logged; return
+        the number of new extract.log lines. Idempotent. Raises if the
+        dispatcher died (per-doc failures do NOT raise — they are rows)."""
+        if not self._drained:
+            self._drained = True
+            if self._started:
+                self._q.put(_SENTINEL)
+                self._thread.join()
+        if self._error is not None:
+            raise RuntimeError("extract dispatcher failed") from self._error
+        return self._count
+
+    # -- dispatcher thread ----------------------------------------------
+
+    def _dispatch(self) -> None:
+        try:
+            self._extract_log.parent.mkdir(parents=True, exist_ok=True)
+            with self._extract_log.open("a") as out:
+                if self._workers <= 1:
+                    self._dispatch_serial(out)
+                else:
+                    self._dispatch_pool(out)
+        except BaseException as e:  # surfaced via submit()/drain()
+            self._error = e
+
+    def _dispatch_serial(self, out) -> None:
+        while True:
+            item = self._q.get()
+            if item is _SENTINEL:
+                return
+            fetch, prev = item
+            res = extract_one_with_prev(
+                fetch, prev, root=self._root, run_id=self._run_id,
+                crawler_version=self._crawler_version,
+            )
+            out.write(res.to_json_line())
+            out.flush()
+            self._count += 1
+
+    def _dispatch_pool(self, out) -> None:
+        window = self._workers * 4  # bounded in-flight: backpressure via queue
+        pending: set[Future] = set()
+        feeding = True
+        with ProcessPoolExecutor(
+            max_workers=self._workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_pool_init,
+            initargs=(
+                self._worker_config_path, str(self._root), self._run_id,
+                self._crawler_version,
+            ),
+        ) as pool:
+            while feeding or pending:
+                while feeding and len(pending) < window:
+                    try:
+                        # Block only when the pool is idle; otherwise scoop
+                        # what's queued and go back to harvesting.
+                        item = self._q.get() if not pending else self._q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is _SENTINEL:
+                        feeding = False
+                        break
+                    fetch, prev = item
+                    pending.add(pool.submit(_pool_extract, fetch, prev))
+                if not pending:
+                    continue
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    out.write(fut.result())
+                    out.flush()
+                    self._count += 1
 
 
 def extract_all(
@@ -843,26 +1078,24 @@ def extract_all(
     conn: sqlite3.Connection,
     crawler_version: str,
     extract_log: Path,
+    workers: int = 1,
+    worker_config_path: Optional[str] = None,
 ) -> int:
-    """Run extract over a stream of fetch results. Appends to extract_log."""
-    extract_log.parent.mkdir(parents=True, exist_ok=True)
-    # Resume: skip URLs already in extract.log.
-    done: set[str] = set()
-    if extract_log.exists():
-        with extract_log.open() as f:
-            for line in f:
-                try:
-                    done.add(json.loads(line)["url"])
-                except (json.JSONDecodeError, KeyError):
-                    continue
-    count = 0
-    with extract_log.open("a") as out:
+    """Run extract over a stream of fetch results. Appends to extract_log.
+
+    Resume: URLs already in extract_log are skipped. workers>1 fans the CPU
+    work out to a spawn-context process pool; the log stays single-writer,
+    in completion order (commit joins by URL, so order is irrelevant)."""
+    ex = StreamingExtractor(
+        root=root, run_id=run_id, conn=conn, crawler_version=crawler_version,
+        extract_log=extract_log, workers=workers,
+        worker_config_path=worker_config_path,
+    )
+    try:
         for fr in fetches:
-            if fr.url in done:
-                continue
-            res = extract_one(fr, root=root, run_id=run_id, conn=conn,
-                              crawler_version=crawler_version)
-            out.write(res.to_json_line())
-            out.flush()
-            count += 1
-    return count
+            ex.submit(fr)
+    except BaseException:
+        with contextlib.suppress(BaseException):
+            ex.drain()
+        raise
+    return ex.drain()
